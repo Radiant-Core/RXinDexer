@@ -535,6 +535,38 @@ class AnalyticsIndex:
         cursor_raw = self.db.utxo_db.get(AnalyticsDBKeys.BACKFILL_CURSOR)
         resume_cursor: Optional[bytes] = cursor_raw if cursor_raw else None
 
+        # Decide once, before the scan, whether this run may own the AB
+        # keyspace. The backfill is a retrofit tool: it exists to populate
+        # analytics for an index synced before the analytics index did. It
+        # runs concurrently with block processing and yields to the event loop
+        # every BACKFILL_CHUNK_SIZE rows, so by the time the scan ends
+        # process_block has advanced many blocks' worth of balances. Writing
+        # this scan's pre-scan totals over them would silently discard that
+        # work, and _needs_backfill can retrigger on a perfectly healthy index
+        # purely because the age distribution looks wrong -- so it is a live
+        # risk, not a theoretical one. Once AB holds anything, process_block
+        # owns it, and scripts/rebuild_balances.py recomputes it from the UTXO
+        # set when it needs correcting.
+        populate_balances = True
+        for _k, _v in self.db.utxo_db.iterator(prefix=AnalyticsDBKeys.BALANCE):
+            populate_balances = False
+            break
+
+        if resume_cursor and populate_balances:
+            # AB is written once, at the very end, from a dict accumulated
+            # during the scan. Honouring the cursor would leave that dict
+            # holding only the rows after it, so every address whose UTXOs
+            # begin before the cursor would be written short and the
+            # distribution summaries would count only part of the keyspace.
+            # AU puts are idempotent, so rescanning costs time and nothing
+            # else.
+            self.logger.info(
+                'Ignoring the resume cursor: balances are written in one '
+                'batch at the end, so they must be summed over the whole '
+                'keyspace'
+            )
+            resume_cursor = None
+
         if resume_cursor:
             self.logger.info(
                 'Resuming analytics backfill from cursor %s', resume_cursor.hex()
@@ -613,18 +645,33 @@ class AnalyticsIndex:
             for k, v in chunk_utxo_meta.items():
                 batch.put(k, v)
 
-        # Write all AB (balance) keys in a single batch — this is safe because
-        # we accumulated the complete per-address total across the whole scan.
-        balance_distribution = {label: 0 for _, label in BALANCE_BUCKETS}
-        balance_amounts = {label: 0 for _, label in BALANCE_BUCKETS}
-        with self.db.utxo_db.write_batch() as batch:
-            for hashX, amount in balance_by_hashX.items():
-                if amount <= 0:
-                    continue
-                batch.put(self._balance_key(hashX), struct.pack('<Q', amount))
-                bucket = self._bucket_name(amount)
-                balance_distribution[bucket] += 1
-                balance_amounts[bucket] += amount
+        if populate_balances:
+            # First population of a retrofitted index: this scan is the only
+            # source of historical balances, so it owns the AB keyspace. The
+            # cursor was cleared above, so the accumulator is complete.
+            balance_distribution = {label: 0 for _, label in BALANCE_BUCKETS}
+            balance_amounts = {label: 0 for _, label in BALANCE_BUCKETS}
+            with self.db.utxo_db.write_batch() as batch:
+                for hashX, amount in balance_by_hashX.items():
+                    if amount <= 0:
+                        continue
+                    batch.put(self._balance_key(hashX),
+                              struct.pack('<Q', amount))
+                    bucket = self._bucket_name(amount)
+                    balance_distribution[bucket] += 1
+                    balance_amounts[bucket] += amount
+            self.logger.info('Populated %d balance keys',
+                             sum(balance_distribution.values()))
+        else:
+            # Balances already exist and are live. Summarise what is stored
+            # instead of overwriting it.
+            balance_distribution, balance_amounts = self._balance_summaries()
+            self.logger.info(
+                'Left the AB keyspace untouched (%d addresses summarised); '
+                'run scripts/rebuild_balances.py to recompute balances from '
+                'the UTXO set if they need it',
+                sum(balance_distribution.values())
+            )
 
         # Write final summaries + clear checkpoint sentinel atomically.
         with self.db.utxo_db.write_batch() as batch:
@@ -658,6 +705,29 @@ class AnalyticsIndex:
             count, distribution
         )
         return distribution
+
+    def _balance_summaries(self) -> Tuple[Dict[str, int], Dict[str, int]]:
+        '''Bucket counts and amounts computed from the stored AB keyspace.
+
+        Used when a backfill must not rewrite balances: the summaries then
+        describe what is actually stored, rather than what this scan happened
+        to accumulate. That also keeps them right for a resumed run, whose
+        accumulator covers only part of the keyspace.
+        '''
+        counts = {label: 0 for _, label in BALANCE_BUCKETS}
+        amounts = {label: 0 for _, label in BALANCE_BUCKETS}
+        prefix = AnalyticsDBKeys.BALANCE
+        for _key, raw in self.db.utxo_db.iterator(prefix=prefix):
+            try:
+                amount = struct.unpack('<Q', raw)[0]
+            except struct.error:
+                continue
+            if amount <= 0:
+                continue
+            bucket = self._bucket_name(amount)
+            counts[bucket] += 1
+            amounts[bucket] += amount
+        return counts, amounts
 
     def get_balance_distribution(self) -> Dict[str, Any]:
         counts = self._get_summary(
