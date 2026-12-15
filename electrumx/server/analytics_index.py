@@ -243,6 +243,18 @@ class AnalyticsIndex:
         key = self._balance_key(hashX)
         if key in self.balance_cache:
             return self.balance_cache[key]
+        if key in self.balance_deletes:
+            # Pending deletion in this flush window. utxo_db still holds the
+            # pre-zeroing value, so reading it would resurrect a balance that
+            # has already been spent to zero -- and because _put_balance calls
+            # balance_deletes.discard() whenever it writes a positive amount,
+            # that stale figure would also cancel the pending delete and
+            # persist for good. process_block handles every spend before every
+            # add, so an address drained and refunded inside one block hits
+            # this path directly; repeated, it inflated single addresses by
+            # orders of magnitude. _get_utxo_meta guards its own delete set
+            # the same way.
+            return 0
         raw = self.db.utxo_db.get(key)
         return struct.unpack('<Q', raw)[0] if raw else 0
 
@@ -326,6 +338,38 @@ class AnalyticsIndex:
             pass
         return script.hex() or hashX.hex()
 
+    @staticmethod
+    def _address_or_none(text: Optional[str]) -> Optional[str]:
+        '''Return text if it is a real base58 address, else None.
+
+        An AD key can hold three different things and only one is an address:
+
+          * a decoded base58 address -- the value we want;
+          * a legacy ``hashX.hex()`` placeholder, written by old builds of
+            _backfill_impl for every address that held a UTXO at the time;
+          * ``script.hex()``, which _display_text returns for any script that
+            is neither 25-byte P2PKH nor 23-byte P2SH. On this chain that is
+            not an edge case: a full repair pass found ~17% of addresses hold
+            contract-style scripts with no address form at all.
+
+        Reporting either of the last two in a field named 'address' hands the
+        caller something it can neither pay to nor look up, and -- because the
+        old placeholder was byte-identical to this method's former fallback --
+        is exactly what kept the hashX bug invisible. They become None, and
+        callers fall back to the hashX reported alongside.
+        '''
+        if not text:
+            return None
+        try:
+            payload = Base58.decode_check(text)
+        except Exception:
+            # Base58Error, TypeError, or anything a malformed stored value
+            # provokes: a single bad row must never fail the whole endpoint.
+            return None
+        # Version byte + hash160. Guards against a non-address string that
+        # happens to satisfy the checksum.
+        return text if len(payload) == 21 else None
+
     def _get_utxo_meta(self, tx_hash: bytes, tx_pos: int) -> Optional[Tuple[int, int, bytes]]:
         key = self._utxo_meta_key(tx_hash, tx_pos)
         raw = self.utxo_meta_cache.get(key)
@@ -398,7 +442,14 @@ class AnalyticsIndex:
                 new_addresses += 1
             active_addresses.add(hashX)
             display_key = self._display_key(hashX)
-            if display and self.db.utxo_db.get(display_key) is None and display_key not in self.display_cache:
+            # Treat an old hashX.hex() placeholder as absent. Earlier builds of
+            # _backfill_impl wrote one for every address holding a UTXO, and a
+            # plain `is None` test would leave those unresolved for good. Any
+            # address the repair script did not reach therefore self-heals the
+            # next time it is spent from or paid to.
+            existing = self.db.utxo_db.get(display_key)
+            if display and (existing is None or existing == hashX.hex().encode()) \
+                    and display_key not in self.display_cache:
                 self.display_cache[display_key] = self._display_text(display, hashX).encode()
                 self.display_height[display_key] = height
             self._put_utxo_meta(height, tx_hash, tx_pos, height, value, hashX)
@@ -496,9 +547,8 @@ class AnalyticsIndex:
         # address are summed before a single final AB write, avoiding races with
         # block_processor's flush() which also writes AB keys concurrently.
         balance_by_hashX: Dict[bytes, int] = defaultdict(int)
-        # Per-chunk AU/AD accumulators — written directly to DB each chunk.
+        # Per-chunk AU accumulator — written directly to DB each chunk.
         chunk_utxo_meta: Dict[bytes, bytes] = {}
-        chunk_display: Dict[bytes, bytes] = {}
 
         prefix = b'u'
         chunk_count = 0
@@ -528,10 +578,15 @@ class AnalyticsIndex:
             # Accumulate per-address balance across the full scan.
             balance_by_hashX[hashX] += value
 
-            # Write AD (display) if not already present — bypass display_cache.
-            display_key = self._display_key(hashX)
-            if display_key not in chunk_display and self.db.utxo_db.get(display_key) is None:
-                chunk_display[display_key] = hashX.hex().encode()
+            # No AD (display) write here. These rows are b'u' + hashX + ... and
+            # carry only an 8-byte amount, so there is no scriptPubKey to decode
+            # into an address. Writing hashX.hex() as a stand-in looked harmless
+            # but was permanent: process_block only fills an AD key it finds
+            # absent, and a placeholder is not absent, so the real address could
+            # never land and get_top_addresses served hashX strings forever.
+            # Leaving the key absent lets the next spend or receive decode it
+            # properly; scripts/repair_display_addresses.py backfills the rest
+            # from the daemon, where the scripts actually live.
 
             age_days = max(0, self._estimate_block_day(height) - self._estimate_block_day(birth_height))
             age_distribution[self._age_bucket_name(age_days)] += value
@@ -540,27 +595,22 @@ class AnalyticsIndex:
             chunk_count += 1
 
             if chunk_count >= BACKFILL_CHUNK_SIZE:
-                # Flush AU/AD for this chunk directly to disk and checkpoint
+                # Flush AU for this chunk directly to disk and checkpoint
                 # the cursor so a crash only loses at most one chunk of work.
                 with self.db.utxo_db.write_batch() as batch:
                     for k, v in chunk_utxo_meta.items():
                         batch.put(k, v)
-                    for k, v in chunk_display.items():
-                        batch.put(k, v)
                     batch.put(AnalyticsDBKeys.BACKFILL_CURSOR, last_key)
                 chunk_utxo_meta.clear()
-                chunk_display.clear()
                 chunk_count = 0
                 self.logger.debug(
                     'Backfill checkpoint: %d UTXOs processed so far', total_utxos
                 )
                 await asyncio.sleep(0)
 
-        # Final AU/AD flush for the trailing partial chunk.
+        # Final AU flush for the trailing partial chunk.
         with self.db.utxo_db.write_batch() as batch:
             for k, v in chunk_utxo_meta.items():
-                batch.put(k, v)
-            for k, v in chunk_display.items():
                 batch.put(k, v)
 
         # Write all AB (balance) keys in a single batch — this is safe because
@@ -702,9 +752,12 @@ class AnalyticsIndex:
         rows = []
         for amount, hashX in page:
             display = self.db.utxo_db.get(self._display_key(hashX))
+            # 'replace' so undecodable bytes degrade to a string the base58
+            # check then rejects, rather than raising mid-page.
+            text = display.decode('utf-8', 'replace') if display else None
             rows.append({
                 'hashX': hashX.hex(),
-                'address': display.decode() if display else hashX.hex(),
+                'address': self._address_or_none(text),
                 'balance': amount,
             })
         return {
