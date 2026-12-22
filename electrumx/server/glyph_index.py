@@ -45,7 +45,7 @@ class GlyphDBKeys:
     TOKEN = b'GT'              # GT + ref -> token info
     METADATA = b'GM'           # GM + metadata_hash -> CBOR metadata
     BALANCE = b'GB'            # GB + scripthash + ref -> amount
-    HISTORY = b'GH'            # GH + ref + height + tx_idx -> event
+    HISTORY = b'GH'            # GH + ref + height(4 be) + tx_idx(4 be) -> event
     BY_TYPE = b'GY'            # GY + type + ref -> (for type queries)
     BY_NAME = b'GN'            # GN + name_hash -> ref (for search)
     BY_TICKER = b'GK'          # GK + ticker -> ref (for FT lookup)
@@ -74,7 +74,11 @@ class GlyphDBKeys:
 # v4: recency-ordered discovery indexes (BY_TYPE_RECENT / BY_PROTO / GLOBAL_RECENT).
 #     Backfillable in place from existing GT rows (deploy_height + protocols are
 #     already stored) — no radiantd rescan; see _migrate_3_to_4.
-CURRENT_SCHEMA_VERSION = 4
+# v5: history keys (GH) store the transaction's position in its block in 4
+#     bytes, not 2. A block can hold more than 65,535 transactions, and the
+#     2-byte field made pack_history_key raise for an event that deep in one.
+#     Rewritten in place; see _migrate_4_to_5.
+CURRENT_SCHEMA_VERSION = 5
 
 
 # History event types
@@ -195,7 +199,25 @@ def pack_token_key(ref: bytes) -> bytes:
 def pack_history_key(ref: bytes, height: int, tx_idx: int) -> bytes:
     """Pack a history key."""
     return (GlyphDBKeys.HISTORY + ref +
-            struct.pack('>I', height) + struct.pack('>H', tx_idx))
+            struct.pack('>II', height, tx_idx))
+
+
+def unpack_history_key(key: bytes) -> Tuple[int, int]:
+    """Return (height, tx_idx) from a history key."""
+    return struct.unpack('>II', key[-8:])
+
+
+_V4_HISTORY_KEY_LEN = len(GlyphDBKeys.HISTORY) + 36 + 4 + 2
+
+
+def widen_v4_history_key(key: bytes) -> bytes:
+    """Return the v5 form of a schema-v4 history key (2-byte position).
+
+    Any other key, a v5 history key included, is returned unchanged.
+    """
+    if len(key) == _V4_HISTORY_KEY_LEN and key.startswith(GlyphDBKeys.HISTORY):
+        return key[:-2] + b'\x00\x00' + key[-2:]
+    return key
 
 
 # v4 discovery indexes ------------------------------------------------------
@@ -615,7 +637,7 @@ class GlyphIndex:
             return
 
         # v < CURRENT — walk the in-place migration chain.
-        migrations = {3: self._migrate_3_to_4}
+        migrations = {3: self._migrate_3_to_4, 4: self._migrate_4_to_5}
         while v < CURRENT_SCHEMA_VERSION:
             migrator = migrations.get(v)
             if migrator is None:
@@ -686,6 +708,81 @@ class GlyphIndex:
         self.logger.info(
             f'Glyph v4 migration complete: {total} tokens backfilled into '
             f'discovery indexes (GZ/GP/GQ)')
+        return total
+
+    def _migrate_4_to_5(self) -> int:
+        """v4 -> v5: widen the position in every history key from 2 to 4 bytes.
+
+        A v4 key is ``GH + ref(36) + height(4) + tx_idx(2)``; v5 stores
+        ``tx_idx`` in 4 bytes. Each v4 row is rewritten under its v5 key and
+        the old key deleted. No radiantd rescan and no block reprocessing.
+
+        Undo records still inside the reorg window name the old keys, so they
+        are rewritten too. Otherwise a reorg just after the upgrade would
+        delete a key that no longer exists and leave the migrated row behind.
+
+        Notes:
+          * Idempotent — a v4 key is told from a v5 key by its length, so a run
+            interrupted before the version stamp is safe to repeat.
+          * Page-committed via ``seek``, like ``_migrate_3_to_4``. A v5 key
+            written by one page can sort after the resume point; it is read
+            again and skipped.
+          * Events v4 failed to write are not recovered. ``pack_history_key``
+            raised for a position above 65,535, so that row was never queued
+            and the block processor skipped the transaction. Getting those
+            back needs a reindex.
+
+        Returns the number of history rows rewritten.
+        """
+        prefix = GlyphDBKeys.HISTORY
+        PAGE = 5000
+        seek = prefix
+        total = 0
+        pages = 0
+        while True:
+            page = []
+            for key, value in self.db.utxo_db.iterator(prefix=prefix, seek=seek):
+                page.append((key, value))
+                if len(page) >= PAGE:
+                    break
+            if not page:
+                break
+            with self.db.utxo_db.write_batch() as batch:
+                for key, value in page:
+                    new_key = widen_v4_history_key(key)
+                    if new_key == key:
+                        continue
+                    batch.put(new_key, value)
+                    batch.delete(key)
+                    total += 1
+            pages += 1
+            if pages % 200 == 0:
+                self.logger.info(
+                    f'Glyph v5 migration: {total} history rows rewritten')
+            if len(page) < PAGE:
+                break
+            # Resume strictly after the last key read (seek is inclusive).
+            seek = page[-1][0] + b'\x00'
+
+        # One undo record at a time: a record covers a whole block, so they
+        # are few but can be large.
+        undo_keys = list(self.db.utxo_db.iterator(
+            prefix=GlyphDBKeys.UNDO, include_value=False))
+        for undo_key in undo_keys:
+            raw = self.db.utxo_db.get(undo_key)
+            if not raw:
+                continue
+            entries = decode_undo(raw)
+            widened = [(widen_v4_history_key(key), prev)
+                       for key, prev in entries]
+            if widened != entries:
+                self.db.utxo_db.put(undo_key, encode_undo(widened))
+
+        self.logger.info(
+            f'Glyph v5 migration complete: {total} history rows rewritten '
+            f'with a 4-byte block position. Token events at a block position '
+            f'above 65,535 that v4 skipped are not restored: a reindex is '
+            f'needed to recover them.')
         return total
 
     def _scrub_denylist_metadata(self) -> None:
@@ -2382,16 +2479,15 @@ class GlyphIndex:
         prefix = GlyphDBKeys.HISTORY + ref
 
         if _use_cursor:
-            seek = self._decode_cursor(cursor) or prefix
+            # A cursor issued before schema v5 is a raw v4 key.
+            seek = widen_v4_history_key(self._decode_cursor(cursor) or prefix)
             entries = []
             next_cursor = None
             for key, value in self.db.utxo_db.iterator(prefix=prefix, seek=seek):
                 if len(entries) >= limit:
                     next_cursor = self._encode_cursor(key)
                     break
-                prefix_len = len(prefix)
-                height = struct.unpack('>I', key[prefix_len:prefix_len + 4])[0]
-                tx_idx = struct.unpack('>H', key[prefix_len + 4:prefix_len + 6])[0]
+                height, tx_idx = unpack_history_key(key)
                 event_type = value[0]
                 txid = value[1:33]
                 entries.append({
@@ -2415,8 +2511,7 @@ class GlyphIndex:
             if len(results) >= limit:
                 break
 
-            height = struct.unpack('>I', key[len(prefix):len(prefix)+4])[0]
-            tx_idx = struct.unpack('>H', key[len(prefix)+4:len(prefix)+6])[0]
+            height, tx_idx = unpack_history_key(key)
             event_type = value[0]
             txid = value[1:33]
 
@@ -2450,9 +2545,7 @@ class GlyphIndex:
             
             total_mints += 1
             if total_mints > offset and len(mints) < limit:
-                prefix_len = len(GlyphDBKeys.HISTORY) + 36  # R5: absolute offsets
-                height = struct.unpack('>I', key[prefix_len:prefix_len + 4])[0]
-                tx_idx = struct.unpack('>H', key[prefix_len + 4:prefix_len + 6])[0]
+                height, tx_idx = unpack_history_key(key)
                 tx_hash = value[1:33] if len(value) >= 33 else b''
                 # MINT events store minted_amount as uint64 after txid
                 minted_amount = 0
@@ -3042,8 +3135,7 @@ class GlyphIndex:
             total_burns += 1
             if total_burns > offset and len(burns) < limit:
                 # Extract height and tx_idx from key
-                height = struct.unpack('>I', key[-6:-2])[0]
-                tx_idx = struct.unpack('>H', key[-2:])[0]
+                height, tx_idx = unpack_history_key(key)
                 tx_hash = value[1:33] if len(value) >= 33 else b''
                 
                 burns.append({
@@ -3080,8 +3172,7 @@ class GlyphIndex:
             
             total_trades += 1
             if total_trades > offset and len(trades) < limit:
-                height = struct.unpack('>I', key[-6:-2])[0]
-                tx_idx = struct.unpack('>H', key[-2:])[0]
+                height, tx_idx = unpack_history_key(key)
                 tx_hash = value[1:33] if len(value) >= 33 else b''
                 
                 trades.append({

@@ -27,7 +27,7 @@ For methods backed by a RocksDB prefix scan, the cursor is the raw
 next-unread key, base64-encoded. Helpers already live in
 `GlyphIndex._encode_cursor` / `_decode_cursor`. Cursor size is bounded
 by the underlying key size; for `glyph.get_history` the key is
-`GH(2) + ref(36) + height(4) + tx_idx(2)` = 44 bytes raw, 60 bytes
+`GH(2) + ref(36) + height(4) + tx_idx(4)` = 46 bytes raw, 64 bytes
 after base64 — well under the 256-byte cap.
 
 For filter-then-sort methods that can't seek (e.g. `list_encrypted_tokens`),
